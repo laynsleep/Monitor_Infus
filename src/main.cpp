@@ -67,6 +67,9 @@ bool servoAvailable=false;
 bool previousIr=HIGH;
 bool oledAvailable=false;
 char deviceId[23];
+char patientId[32]="-";
+char roomId[32]="-";
+char infusType[32]="-";
 bool buzzerAlarm=false, buzzerWasAlarm=false, buzzerOn=false;
 unsigned long buzzerStartMs=0;
 
@@ -193,6 +196,21 @@ int getPercent(float value, float hi, float lo=0.0f) {
   return constrain((int)((value-lo)/span*100.0f),0,100);
 }
 
+// Persentase dengan satu angka desimal untuk payload MQTT (mis. 90.5).
+float getPercentFloat(float value, float hi, float lo=0.0f) {
+  float span=hi-lo;
+  if (span<=0.0f) return 0.0f;
+  float pct=constrain(100.0f*(value-lo)/span,0.0f,100.0f);
+  return roundf(pct*10.0f)/10.0f;
+}
+
+// Salin string JSON ke buffer tetap agar payload tidak overflow.
+static void copyJsonString(char* dest, size_t size, const char* src) {
+  if (!src || size==0) return;
+  strncpy(dest,src,size-1);
+  dest[size-1]='\0';
+}
+
 void showDisplay() {
   if (!oledAvailable) return;
   int percent=getPercent(berat, beratPenuh);
@@ -228,7 +246,15 @@ void mqttCallback(char* topic, byte* payload, unsigned int length) {
   if (!doc["deviceId"].is<const char*>()) return;
   if (strcmp(doc["deviceId"].as<const char*>(),deviceId)!=0) return;
 
+  // Identitas opsional: disimpan agar dikirim ulang di payload telemetri.
+  if (doc["patientId"].is<const char*>())
+    copyJsonString(patientId,sizeof(patientId),doc["patientId"].as<const char*>());
+  if (doc["roomId"].is<const char*>())
+    copyJsonString(roomId,sizeof(roomId),doc["roomId"].as<const char*>());
+
   JsonObject data=doc["data"].as<JsonObject>();
+  if (data["infusType"].is<const char*>())
+    copyJsonString(infusType,sizeof(infusType),data["infusType"].as<const char*>());
   if (!data["tpm"].is<float>()) {
     publishCommandError("tpm harus angka");
     return;
@@ -284,13 +310,22 @@ void publishData() {
   if (!mqtt.connected()) return;
   JsonDocument doc;
 
-  doc["device_id"]=deviceId;
-  doc["weight_g"]=berat;
-  doc["percent"]=getPercent(berat, beratPenuh);
-  doc["drops_per_minute"]=measuredDpm;
-  doc["setpoint_dpm"]=setpointDpm;
-  doc["servo_angle_deg"]=servoAngle;
-  doc["status"]=statusText[(int)status];
+  doc["deviceId"]=deviceId;
+  doc["patientId"]=patientId;
+  doc["roomId"]=roomId;
+
+  JsonObject data=doc["data"].to<JsonObject>();  // buat member "data" (bukan as<> yang hanya membaca)
+
+  // DPM terukur (bukan setpoint), dibulatkan 1 desimal agar seragam dengan format dashboard
+  data["tpm"]=roundf(measuredDpm*10.0f)/10.0f;
+  data["infusType"]=infusType;
+  data["percent"]=getPercentFloat(berat,beratPenuh);
+  data["servo"]=servoAngle;
+  // volume bilangan bulat ditulis sebagai int agar tampil 5000, bukan 5000.0
+  if (fabsf(beratPenuh-roundf(beratPenuh))<0.01f)
+    data["volume"]=(long)beratPenuh;
+  else
+    data["volume"]=beratPenuh;
 
   char payload[256];
   size_t n=serializeJson(doc, payload,sizeof(payload));
